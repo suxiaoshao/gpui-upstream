@@ -1965,11 +1965,13 @@ mod test {
         struct TestView {
             state: ListState,
             focus_handle: FocusHandle,
+            action_positions: Rc<RefCell<Vec<Pixels>>>,
         }
 
         impl Render for TestView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let focus_handle = self.focus_handle.clone();
+                let action_positions = self.action_positions.clone();
                 div()
                     .id("container")
                     .role(Role::List)
@@ -1985,10 +1987,22 @@ mod test {
                             if ix != 2 {
                                 return item.into_any();
                             }
+                            let action_positions = action_positions.clone();
                             item.track_focus(&focus_handle)
                                 .child(
                                     canvas(
-                                        |bounds, window, _| {
+                                        move |bounds, window, _| {
+                                            let id = window
+                                                .element_id_stack
+                                                .global_id()
+                                                .accesskit_node_id();
+                                            window.on_a11y_action(
+                                                id,
+                                                accesskit::Action::Increment,
+                                                move |_, _, _| {
+                                                    action_positions.borrow_mut().push(bounds.top())
+                                                },
+                                            );
                                             window.request_autoscroll(Bounds::from_corners(
                                                 point(bounds.left(), bounds.top() - px(30.)),
                                                 point(bounds.right(), bounds.top() + px(5.)),
@@ -2006,12 +2020,14 @@ mod test {
         }
 
         let state = ListState::new(5, crate::ListAlignment::Top, px(20.));
+        let action_positions = Rc::new(RefCell::new(Vec::new()));
         let (_, cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             TestView {
                 state: state.clone(),
                 focus_handle,
+                action_positions: action_positions.clone(),
             }
         });
         cx.simulate_accessibility_activation();
@@ -2024,7 +2040,7 @@ mod test {
             });
             window.draw(cx).clear(cx);
 
-            let update = window.a11y.last_tree_update().unwrap();
+            let update = window.last_a11y_tree_update().unwrap();
             let nodes: gpui_util::collections::FxHashMap<_, _> =
                 update.nodes.iter().map(|(id, node)| (*id, node)).collect();
             assert_eq!(nodes.len(), update.nodes.len());
@@ -2046,6 +2062,20 @@ mod test {
                     item.bounds().unwrap().y0,
                     (top * window.scale_factor()) as f64
                 );
+            }
+
+            #[cfg(not(target_family = "wasm"))]
+            {
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Increment,
+                        target_tree: update.tree_id,
+                        target_node: update.focus,
+                        data: None,
+                    },
+                    cx,
+                );
+                assert_eq!(*action_positions.borrow(), [px(30.)]);
             }
         });
     }

@@ -150,9 +150,7 @@ pub(crate) struct A11y {
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     transaction_depth: usize,
-    // An element with an id but no role can register focus without pushing a
-    // node. Track these writes independently, including overwritten values.
-    focus_ids_undo: Vec<(NodeId, Option<FocusId>)>,
+    undo_log: Vec<A11yUndo>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
@@ -169,6 +167,13 @@ pub(crate) struct A11y {
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
 }
 
+/// Registrations can target existing nodes or elements without a role, so
+/// discarding the new nodes alone cannot undo them.
+enum A11yUndo {
+    RestoreFocus(NodeId, Option<FocusId>),
+    PopListener(NodeId),
+}
+
 /// State that a failed prepaint pass must restore before retrying.
 pub(super) struct A11yCheckpoint {
     node_count: usize,
@@ -176,7 +181,7 @@ pub(super) struct A11yCheckpoint {
     stack_depth: usize,
     focus: Option<NodeId>,
     active_descendant: Option<NodeId>,
-    focus_ids_undo_len: usize,
+    undo_len: usize,
 }
 
 impl A11y {
@@ -192,7 +197,7 @@ impl A11y {
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             transaction_depth: 0,
-            focus_ids_undo: Vec::new(),
+            undo_log: Vec::new(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             window_title,
@@ -257,7 +262,23 @@ impl A11y {
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         let previous = self.focus_ids.insert(node_id, focus_id);
         if self.transaction_depth > 0 {
-            self.focus_ids_undo.push((node_id, previous));
+            self.undo_log
+                .push(A11yUndo::RestoreFocus(node_id, previous));
+        }
+    }
+
+    pub(super) fn add_action_listener(
+        &mut self,
+        node_id: NodeId,
+        action: Action,
+        listener: A11yActionListener,
+    ) {
+        self.action_listeners
+            .entry(node_id)
+            .or_default()
+            .push((action, listener));
+        if self.transaction_depth > 0 {
+            self.undo_log.push(A11yUndo::PopListener(node_id));
         }
     }
 
@@ -273,7 +294,7 @@ impl A11y {
             stack_depth: self.nodes.ids_stack.len(),
             focus: self.nodes.focus,
             active_descendant: self.nodes.active_descendant,
-            focus_ids_undo_len: self.focus_ids_undo.len(),
+            undo_len: self.undo_log.len(),
         }
     }
 
@@ -299,15 +320,22 @@ impl A11y {
 
         nodes.focus = checkpoint.focus;
         nodes.active_descendant = checkpoint.active_descendant;
-        for (id, previous) in self
-            .focus_ids_undo
-            .drain(checkpoint.focus_ids_undo_len..)
-            .rev()
-        {
-            match previous {
-                Some(focus_id) => self.focus_ids.insert(id, focus_id),
-                None => self.focus_ids.remove(&id),
-            };
+        for undo in self.undo_log.drain(checkpoint.undo_len..).rev() {
+            match undo {
+                A11yUndo::RestoreFocus(id, Some(focus_id)) => {
+                    self.focus_ids.insert(id, focus_id);
+                }
+                A11yUndo::RestoreFocus(id, None) => {
+                    self.focus_ids.remove(&id);
+                }
+                A11yUndo::PopListener(id) => {
+                    let listeners = self.action_listeners.get_mut(&id).unwrap();
+                    listeners.pop();
+                    if listeners.is_empty() {
+                        self.action_listeners.remove(&id);
+                    }
+                }
+            }
         }
     }
 
@@ -315,7 +343,7 @@ impl A11y {
         // A committed inner transaction can still be rolled back by its parent.
         self.transaction_depth -= 1;
         if self.transaction_depth == 0 {
-            self.focus_ids_undo.clear();
+            self.undo_log.clear();
         }
     }
 
@@ -388,13 +416,16 @@ impl A11y {
         update
     }
 
-    #[cfg(test)]
-    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
-        self.debug.last_tree_update.as_ref()
-    }
-
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
         self.debug.to_json()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Window {
+    /// Returns the last accessibility tree captured for this window.
+    pub fn last_a11y_tree_update(&self) -> Option<&TreeUpdate> {
+        self.a11y.debug.last_tree_update.as_ref()
     }
 }
 
@@ -1075,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn outer_rollback_discards_committed_inner_nodes_and_focus_registrations() {
+    fn outer_rollback_discards_committed_inner_nodes_and_registrations() {
         let mut a11y = new_a11y();
         let without_role = NodeId(1);
         let item = NodeId(2);
@@ -1083,6 +1114,11 @@ mod tests {
         let original = handles.insert(());
         let replacement = handles.insert(());
         a11y.set_focusable(without_role, original);
+        a11y.add_action_listener(
+            ROOT_NODE_ID,
+            accesskit::Action::Click,
+            Box::new(|_, _, _| {}),
+        );
 
         let outer = a11y.begin_transaction();
         let _inner = a11y.begin_transaction();
@@ -1091,12 +1127,23 @@ mod tests {
         a11y.set_focus(item);
         a11y.nodes.pop();
         a11y.set_focusable(without_role, replacement);
+        a11y.add_action_listener(
+            ROOT_NODE_ID,
+            accesskit::Action::Focus,
+            Box::new(|_, _, _| {}),
+        );
+        a11y.add_action_listener(item, accesskit::Action::Click, Box::new(|_, _, _| {}));
         a11y.end_transaction();
 
         assert_eq!(a11y.focus_ids[&without_role], replacement);
+        assert_eq!(a11y.action_listeners[&ROOT_NODE_ID].len(), 2);
         a11y.rollback(outer);
         a11y.end_transaction();
 
+        assert!(!a11y.action_listeners.contains_key(&item));
+        let listeners = &a11y.action_listeners[&ROOT_NODE_ID];
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].0, accesskit::Action::Click);
         assert_eq!(a11y.focus_ids[&without_role], original);
         assert!(!a11y.focus_ids.contains_key(&item));
         assert!(!a11y.node_bounds.contains_key(&item));

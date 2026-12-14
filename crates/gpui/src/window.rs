@@ -1095,6 +1095,55 @@ pub(crate) struct PrepaintStateIndex {
     line_layout_index: LineLayoutIndex,
 }
 
+/// A retry also needs state that isn't part of a cached view's prepaint range.
+struct PrepaintCheckpoint {
+    index: PrepaintStateIndex,
+    a11y: Option<a11y::A11yCheckpoint>,
+}
+
+impl PrepaintCheckpoint {
+    fn begin(window: &mut Window) -> Self {
+        Self {
+            index: window.prepaint_index(),
+            a11y: window
+                .a11y
+                .is_active()
+                .then(|| window.a11y.begin_transaction()),
+        }
+    }
+
+    fn finish<T, E>(self, window: &mut Window, result: &Result<T, E>) {
+        let Self { index, a11y } = self;
+        if let Some(checkpoint) = a11y {
+            if result.is_err() {
+                window.a11y.rollback(checkpoint);
+            }
+            window.a11y.end_transaction();
+        }
+        if result.is_ok() {
+            return;
+        }
+
+        let PrepaintStateIndex {
+            hitboxes_index,
+            tooltips_index,
+            deferred_draws_index,
+            dispatch_tree_index,
+            accessed_element_states_index,
+            line_layout_index,
+        } = index;
+        let frame = &mut window.next_frame;
+        frame.hitboxes.truncate(hitboxes_index);
+        frame.tooltip_requests.truncate(tooltips_index);
+        frame.deferred_draws.truncate(deferred_draws_index);
+        frame.dispatch_tree.truncate(dispatch_tree_index);
+        frame
+            .accessed_element_states
+            .truncate(accessed_element_states_index);
+        window.text_system.truncate_layouts(line_layout_index);
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
@@ -5136,31 +5185,9 @@ impl Window {
     /// called during the prepaint phase of element drawing.
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
-        let index = self.prepaint_index();
-        let a11y_checkpoint = self.a11y.is_active().then(|| self.a11y.begin_transaction());
+        let checkpoint = PrepaintCheckpoint::begin(self);
         let result = f(self);
-        if let Some(checkpoint) = a11y_checkpoint {
-            if result.is_err() {
-                self.a11y.rollback(checkpoint);
-            }
-            self.a11y.end_transaction();
-        }
-        if result.is_err() {
-            self.next_frame.hitboxes.truncate(index.hitboxes_index);
-            self.next_frame
-                .tooltip_requests
-                .truncate(index.tooltips_index);
-            self.next_frame
-                .deferred_draws
-                .truncate(index.deferred_draws_index);
-            self.next_frame
-                .dispatch_tree
-                .truncate(index.dispatch_tree_index);
-            self.next_frame
-                .accessed_element_states
-                .truncate(index.accessed_element_states_index);
-            self.text_system.truncate_layouts(index.line_layout_index);
-        }
+        checkpoint.finish(self, &result);
         result
     }
 
@@ -8232,10 +8259,7 @@ impl Window {
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
         self.a11y
-            .action_listeners
-            .entry(node_id)
-            .or_default()
-            .push((action, Box::new(listener)));
+            .add_action_listener(node_id, action, Box::new(listener));
     }
 
     #[cfg(not(target_family = "wasm"))]
