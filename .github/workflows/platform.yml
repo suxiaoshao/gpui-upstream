@@ -6,7 +6,6 @@ on:
     inputs:
       linux: { type: boolean, required: true }
       windows: { type: boolean, required: true }
-      metal: { type: boolean, required: true }
       web: { type: boolean, required: true }
       ios: { type: boolean, default: false }
       freebsd: { type: boolean, default: false }
@@ -141,36 +140,6 @@ jobs:
             $smoke.Dispose()
           }
 
-  metal:
-    if: inputs.metal
-    name: Headless Metal atlas uploads
-    runs-on: macos-15
-    timeout-minutes: 45
-    env:
-      BENCH_MEASUREMENT: wall-time
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-        with: *cache
-      - name: Build the Metal benchmark
-        shell: bash
-        run: |
-          if ! xcrun --sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-            xcrun --sdk macosx metal --version
-          fi
-          feature_tree=$(cargo tree --locked -p gpui_platform --features bench-support -e normal,build,dev,features)
-          if grep -F 'feature "test-support"' <<< "$feature_tree"; then
-            echo 'The Metal smoke must not enable test-support.' >&2
-            exit 1
-          fi
-          cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload --no-run
-      - name: Exercise atlas uploads and validate pixels
-        timeout-minutes: 5
-        run: cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload -- --test
-
   wasm:
     if: inputs.web
     name: Stable Wasm and threaded Chromium
@@ -251,7 +220,7 @@ jobs:
 
   ios-simulator:
     if: inputs.ios
-    name: iOS simulator app and native text input
+    name: iOS simulator app, unit tests and native text input
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -268,7 +237,7 @@ jobs:
             xcrun --sdk iphonesimulator metal --version
           fi
           rustup target add aarch64-apple-ios-sim
-      - name: Launch the example and run UIKit text input checks
+      - name: Launch the example and run unit tests and UIKit text input checks
         run: bash .github/scripts/ios-simulator-smoke.sh
       - name: Upload simulator diagnostics
         if: always()
