@@ -44,10 +44,10 @@ use objc2_app_kit::{
     NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
     NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -95,7 +95,7 @@ const NSFloatingWindowLevel: NSInteger = 3;
 #[allow(non_upper_case_globals)]
 const NSPopUpWindowLevel: NSInteger = 101;
 #[derive(PartialEq)]
-pub enum UserTabbingPreference {
+pub(crate) enum UserTabbingPreference {
     Never,
     Always,
     InFullScreen,
@@ -665,7 +665,6 @@ enum FrameSource {
 struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
-    background_executor: BackgroundExecutor,
     native_window: *mut AnyObject,
     native_view: NonNull<AnyObject>,
     blurred_view: Option<*mut AnyObject>,
@@ -1021,7 +1020,7 @@ pub(crate) struct MacWindow(
 );
 
 impl MacWindow {
-    pub fn open(
+    pub(crate) fn open(
         handle: AnyWindowHandle,
         WindowParams {
             window_bounds,
@@ -1041,7 +1040,6 @@ impl MacWindow {
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
         foreground_executor: ForegroundExecutor,
-        background_executor: BackgroundExecutor,
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
     ) -> Result<Self> {
@@ -1188,7 +1186,6 @@ impl MacWindow {
                 Mutex::new(MacWindowState {
                     handle,
                     foreground_executor,
-                    background_executor,
                     native_window,
                     native_view: native_view_ptr,
                     blurred_view: None,
@@ -1293,6 +1290,14 @@ impl MacWindow {
             let _: () = msg_send![
             native_view,
             setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawPolicy::DuringViewResize
+            ];
+            // A frame drawn at a size the window has since left is shown at
+            // the top left rather than stretched to the new size, which shakes
+            // the content while the window is resized. AppKit sets the layer's
+            // contents gravity from this, so setting it on the layer has no effect.
+            let _: () = msg_send![
+            native_view,
+            setLayerContentsPlacement: NSViewLayerContentsPlacement::TopLeft
             ];
 
             let native_view: *mut AnyObject = msg_send![native_view, autorelease];
@@ -1422,7 +1427,7 @@ impl MacWindow {
         })
     }
 
-    pub fn active_window() -> Option<AnyWindowHandle> {
+    pub(crate) fn active_window() -> Option<AnyWindowHandle> {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let main_window: *mut AnyObject = msg_send![app, mainWindow];
@@ -1439,7 +1444,7 @@ impl MacWindow {
         }
     }
 
-    pub fn ordered_windows() -> Vec<AnyWindowHandle> {
+    pub(crate) fn ordered_windows() -> Vec<AnyWindowHandle> {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let windows: *mut AnyObject = msg_send![app, orderedWindows];
@@ -1458,7 +1463,7 @@ impl MacWindow {
         }
     }
 
-    pub fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {
+    pub(crate) fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {
         unsafe {
             let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
             let domain = ns_string("NSGlobalDomain");
@@ -3286,7 +3291,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                             weak_window_state,
                             lock.synthetic_drag_counter,
                             event.clone(),
-                            lock.background_executor.clone(),
+                            executor.background_executor(),
                         ))
                         .detach();
                 }
