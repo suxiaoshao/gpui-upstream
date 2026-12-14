@@ -61,7 +61,9 @@ impl SvgData {
 
 impl PartialEq for SvgData {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        let Self(left_storage) = self;
+        let Self(right_storage) = other;
+        match (left_storage, right_storage) {
             (SvgDataStorage::Static(left), SvgDataStorage::Static(right)) => {
                 std::ptr::eq(*left, *right)
             }
@@ -85,8 +87,9 @@ impl Eq for SvgData {}
 
 impl Hash for SvgData {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(&self.0).hash(state);
-        match &self.0 {
+        let Self(storage) = self;
+        std::mem::discriminant(storage).hash(state);
+        match storage {
             SvgDataStorage::Static(bytes) => {
                 bytes.as_ptr().hash(state);
                 bytes.len().hash(state);
